@@ -47,6 +47,7 @@ struct DashboardView: View {
     @State private var isBusy: Bool = false
     @State private var isLoadingAccounts: Bool = false
     @State private var pendingSyncBundleIds: Set<String> = []
+    @State private var legacyRunningNames: [String] = []
     @State private var lastRunningBundleIds: Set<String> = []
     @State private var deleteCandidate: WeChatManager.InstanceStoragePath?
     @State private var showDeleteConfirmation: Bool = false
@@ -55,6 +56,9 @@ struct DashboardView: View {
     /// 各实例聊天数据目录的磁盘占用（字节），会话内缓存
     @State private var storageSizes: [String: Int64] = [:]
     @State private var sizeScansInProgress: Set<String> = []
+    @State private var sizeScanTimestamps: [String: Date] = [:]
+    /// 同一实例 5 分钟内不重复全量递归扫描 xwechat_files，避免切回窗口频繁狂扫硬盘
+    private let sizeScanCooldown: TimeInterval = 300
     @State private var showOnboarding: Bool = false
     @State private var showResetConfirmation: Bool = false
     @State private var showRecloneConfirmation: Bool = false
@@ -74,6 +78,9 @@ struct DashboardView: View {
                 showOnboarding = true
             }
             conflictPaths = state.duplicateAppPaths
+            DispatchQueue.global(qos: .utility).async {
+                weChatManager.hardenExistingClonesOnLaunch()
+            }
             refreshAccountRows()
         }
         .onChange(of: selectedPage) { page in
@@ -222,6 +229,9 @@ struct DashboardView: View {
             if !conflictPaths.isEmpty {
                 conflictWarning
             }
+            if !legacyRunningNames.isEmpty {
+                legacyCloneWarning
+            }
             if !onboardingDismissed {
                 welcomeBanner
             }
@@ -328,6 +338,24 @@ struct DashboardView: View {
                     .foregroundColor(.secondary)
                     .textSelection(.enabled)
             }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.08), in: RoundedRectangle(cornerRadius: 10, style: .continuous))
+    }
+
+    @ViewBuilder
+    private var legacyCloneWarning: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label(
+                "检测到旧版多开副本仍在运行：\(legacyRunningNames.joined(separator: "、"))",
+                systemImage: "exclamationmark.triangle.fill"
+            )
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundColor(.orange)
+            Text("请先在下方退出并通过 WeClone 重新打开以完成自动修复（不影响聊天记录，避免后台更新死循环占用磁盘）；若近期磁盘空间异常变少，修复后重启一次电脑即可释放。")
+                .font(.system(size: 11))
+                .foregroundColor(.secondary)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -878,14 +906,19 @@ struct DashboardView: View {
     /// 后台扫描数据目录，避免主线程磁盘 I/O
     private func refreshAccountRows() {
         isLoadingAccounts = true
+        let runningIds = Set(weChatManager.getRunningMainWeChatBundleIds())
         DispatchQueue.global(qos: .userInitiated).async {
             let rows = weChatManager.getInstanceStoragePaths()
             let pendingSync = Set(
                 rows.map { $0.bundleIdentifier }
                     .filter { weChatManager.cloneNeedsSync(bundleId: $0) })
+            let legacyRunning = rows
+                .filter { runningIds.contains($0.bundleIdentifier) && weChatManager.cloneNeedsSparkleFix(bundleId: $0.bundleIdentifier) }
+                .map { $0.appName }
             DispatchQueue.main.async {
                 accountRows = rows
                 pendingSyncBundleIds = pendingSync
+                legacyRunningNames = legacyRunning
                 for row in rows where aliasInputs[row.bundleIdentifier] == nil {
                     aliasInputs[row.bundleIdentifier] = row.appName
                 }
@@ -904,11 +937,15 @@ struct DashboardView: View {
         }
     }
 
-    /// 逐个实例后台统计数据目录体积；进行中的实例不重复扫，已有缓存值先展示旧值
-    private func scanStorageSizes(for rows: [WeChatManager.InstanceStoragePath]) {
+    /// 逐个实例后台统计数据目录体积；进行中的实例不重复扫，5 分钟冷却期内沿用缓存值
+    private func scanStorageSizes(for rows: [WeChatManager.InstanceStoragePath], force: Bool = false) {
+        let now = Date()
         for row in rows where row.wechatFilesExists {
             let bundleId = row.bundleIdentifier
             guard !sizeScansInProgress.contains(bundleId) else { continue }
+            if !force, let last = sizeScanTimestamps[bundleId], now.timeIntervalSince(last) < sizeScanCooldown {
+                continue
+            }
             sizeScansInProgress.insert(bundleId)
             let target = row.wechatFilesPath
             DispatchQueue.global(qos: .utility).async {
@@ -916,6 +953,7 @@ struct DashboardView: View {
                 DispatchQueue.main.async {
                     if let size {
                         storageSizes[bundleId] = size
+                        sizeScanTimestamps[bundleId] = Date()
                     }
                     sizeScansInProgress.remove(bundleId)
                 }

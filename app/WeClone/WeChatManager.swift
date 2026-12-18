@@ -222,6 +222,7 @@ class WeChatManager: ObservableObject {
         if let trashed = moveToTrash(path: containerPath) {
             trashedItems.append(trashed)
         }
+        trashedItems.append(contentsOf: trashCloneSidecars(forBundleId: bundleId))
 
         var aliases = loadAliases()
         aliases.removeValue(forKey: bundleId)
@@ -237,18 +238,45 @@ class WeChatManager: ObservableObject {
         return "已删除 \(name)：副本与数据目录进了废纸篓，可在维护页撤销。"
     }
 
-    /// 副本是否落后于原版微信（下次启动这个副本时会自动重建）
+    /// 副本是否需要重建（落后于原版微信，或尚未禁用自带 Sparkle 自动更新）
     func cloneNeedsSync(bundleId: String) -> Bool {
         guard bundleId != "com.tencent.xinWeChat",
-              let index = cloneIndex(fromBundleId: bundleId),
-              let source = findWeChatApp() else {
+              let index = cloneIndex(fromBundleId: bundleId) else {
             return false
         }
         let clonePath = "\(cloneRootDirectory)/WeChat\(index).app"
         guard FileManager.default.fileExists(atPath: clonePath) else {
             return false
         }
+        if cloneNeedsSparkleHardening(at: clonePath) {
+            return true
+        }
+        guard let source = findWeChatApp() else {
+            return false
+        }
         return needsUpdate(clonePath: clonePath, sourcePath: source.path)
+    }
+
+    /// 副本是否尚未在 Info.plist 中禁用自带 Sparkle 自动更新
+    func cloneNeedsSparkleFix(bundleId: String) -> Bool {
+        guard bundleId != "com.tencent.xinWeChat",
+              let index = cloneIndex(fromBundleId: bundleId) else {
+            return false
+        }
+        let clonePath = "\(cloneRootDirectory)/WeChat\(index).app"
+        guard FileManager.default.fileExists(atPath: clonePath) else {
+            return false
+        }
+        return cloneNeedsSparkleHardening(at: clonePath)
+    }
+
+    /// 启动时后台静默加固既有旧副本：关闭 Sparkle 自动更新偏好，未运行的顺手清掉卡住的更新缓存
+    func hardenExistingClonesOnLaunch() {
+        let running = Set(getRunningMainWeChatBundleIds())
+        for clone in listCloneApps() where cloneNeedsSparkleHardening(at: clone.path) {
+            let isRunning = running.contains(clone.bundleId)
+            disableSparkleAutoUpdate(forBundleId: clone.bundleId, clearCache: !isRunning)
+        }
     }
 
     /// 递归统计目录的磁盘占用（字节）。目录不存在或不可读返回 nil。
@@ -288,21 +316,18 @@ class WeChatManager: ObservableObject {
         let clonedPath = "\(cloneRootDirectory)/WeChat\(cloneIndex).app"
         let bundleId = "com.tencent.xinWeChat.multi\(cloneIndex)"
 
-        if FileManager.default.fileExists(atPath: clonedPath) {
-            // 副本身份不对（改名失败或来历不明的手工拷贝）会顶替原版身份、混入窗口列表，直接重建
+        let isRunning = getRunningMainWeChatBundleIds().contains(bundleId)
+        let existingExists = FileManager.default.fileExists(atPath: clonedPath)
+        var canFallbackToExisting = false
+
+        if existingExists {
+            if isRunning {
+                disableSparkleAutoUpdate(forBundleId: bundleId, clearCache: false)
+                return clonedPath
+            }
+            // 副本身份不对（改名失败或来历不明的手工拷贝）不能继续回退使用，必须重建替换
             let existingBundleId = readBundleIdentifier(fromAppPath: clonedPath)
             if existingBundleId != bundleId {
-                do {
-                    try FileManager.default.removeItem(atPath: clonedPath)
-                } catch {
-                    appendLaunchLog(
-                        bundleIdentifier: bundleId,
-                        appPath: clonedPath,
-                        status: "失败",
-                        detail: "副本身份不对（标成了 \(existingBundleId ?? "未知")）且无法删除，请手动处理 \(clonedPath)"
-                    )
-                    return nil
-                }
                 appendLaunchLog(
                     bundleIdentifier: bundleId,
                     appPath: clonedPath,
@@ -310,52 +335,103 @@ class WeChatManager: ObservableObject {
                     detail: "副本身份不对（标成了 \(existingBundleId ?? "未知")），正在重建"
                 )
             } else if needsUpdate(clonePath: clonedPath, sourcePath: sourcePath) {
-                do {
-                    try FileManager.default.removeItem(atPath: clonedPath)
-                    appendLaunchLog(
-                        bundleIdentifier: bundleId,
-                        appPath: clonedPath,
-                        status: "同步中",
-                        detail: "检测到原版微信已更新，正在重建克隆"
-                    )
-                } catch {
-                    appendLaunchLog(
-                        bundleIdentifier: bundleId,
-                        appPath: clonedPath,
-                        status: "同步失败",
-                        detail: "删除旧版克隆失败，将使用旧版启动: \(error.localizedDescription)"
-                    )
-                    return clonedPath
-                }
+                canFallbackToExisting = true
+                appendLaunchLog(
+                    bundleIdentifier: bundleId,
+                    appPath: clonedPath,
+                    status: "同步中",
+                    detail: "检测到原版微信已更新，正在重建克隆"
+                )
+            } else if cloneNeedsSparkleHardening(at: clonedPath) {
+                canFallbackToExisting = true
+                appendLaunchLog(
+                    bundleIdentifier: bundleId,
+                    appPath: clonedPath,
+                    status: "重建中",
+                    detail: "检测到副本未禁用自带自动更新，正在重建"
+                )
             } else {
+                disableSparkleAutoUpdate(forBundleId: bundleId, clearCache: true)
                 return clonedPath
             }
         }
 
-        guard copyBundleWithCloneSupport(from: sourcePath, to: clonedPath) else {
+        // 先在同级临时目录完成复制、改元数据与签名，全部成功后再原子替换旧副本，
+        // 避免重建中途因磁盘满等原因失败导致旧副本消失
+        let pid = ProcessInfo.processInfo.processIdentifier
+        let stagingPath = "\(cloneRootDirectory)/.WeChat\(cloneIndex).app.staging.\(pid)"
+        let backupPath = "\(cloneRootDirectory)/.WeChat\(cloneIndex).app.old.\(pid)"
+        let fm = FileManager.default
+        try? fm.removeItem(atPath: stagingPath)
+        try? fm.removeItem(atPath: backupPath)
+
+        guard copyBundleWithCloneSupport(from: sourcePath, to: stagingPath) else {
+            try? fm.removeItem(atPath: stagingPath)
             appendLaunchLog(
                 bundleIdentifier: bundleId,
                 appPath: clonedPath,
-                status: "失败",
-                detail: "复制微信失败"
+                status: canFallbackToExisting ? "同步失败" : "失败",
+                detail: canFallbackToExisting ? "复制新版微信失败，将保留并使用旧版启动" : "复制微信失败"
             )
+            if canFallbackToExisting {
+                disableSparkleAutoUpdate(forBundleId: bundleId, clearCache: true)
+                return clonedPath
+            }
             return nil
         }
 
-        guard updateBundleMetadata(appPath: clonedPath, bundleId: bundleId, displayName: "WeChat\(cloneIndex)"),
-              readBundleIdentifier(fromAppPath: clonedPath) == bundleId else {
-            // 改名没写成会留下一个顶着原版身份的假副本，必须清掉
-            try? FileManager.default.removeItem(atPath: clonedPath)
+        guard updateBundleMetadata(appPath: stagingPath, bundleId: bundleId, displayName: "WeChat\(cloneIndex)"),
+              readBundleIdentifier(fromAppPath: stagingPath) == bundleId else {
+            try? fm.removeItem(atPath: stagingPath)
             appendLaunchLog(
                 bundleIdentifier: bundleId,
                 appPath: clonedPath,
-                status: "失败",
-                detail: "更新克隆应用元数据失败，已清理残留"
+                status: canFallbackToExisting ? "同步失败" : "失败",
+                detail: canFallbackToExisting ? "更新克隆应用元数据失败，已清理临时残留并将使用旧版启动" : "更新克隆应用元数据失败，已清理残留"
             )
+            if canFallbackToExisting {
+                disableSparkleAutoUpdate(forBundleId: bundleId, clearCache: true)
+                return clonedPath
+            }
             return nil
         }
 
-        signApp(appPath: clonedPath)
+        signApp(appPath: stagingPath)
+
+        do {
+            if fm.fileExists(atPath: clonedPath) {
+                try fm.moveItem(atPath: clonedPath, toPath: backupPath)
+            }
+            do {
+                try fm.moveItem(atPath: stagingPath, toPath: clonedPath)
+            } catch {
+                if fm.fileExists(atPath: backupPath) {
+                    try? fm.moveItem(atPath: backupPath, toPath: clonedPath)
+                }
+                try? fm.removeItem(atPath: stagingPath)
+                throw error
+            }
+            if fm.fileExists(atPath: backupPath) {
+                try? fm.removeItem(atPath: backupPath)
+            }
+        } catch {
+            try? fm.removeItem(atPath: stagingPath)
+            appendLaunchLog(
+                bundleIdentifier: bundleId,
+                appPath: clonedPath,
+                status: canFallbackToExisting ? "同步失败" : "失败",
+                detail: canFallbackToExisting
+                    ? "替换旧版克隆失败，将使用旧版启动: \(error.localizedDescription)"
+                    : "写入克隆应用失败: \(error.localizedDescription)"
+            )
+            if canFallbackToExisting && fm.fileExists(atPath: clonedPath) {
+                disableSparkleAutoUpdate(forBundleId: bundleId, clearCache: true)
+                return clonedPath
+            }
+            return nil
+        }
+
+        disableSparkleAutoUpdate(forBundleId: bundleId, clearCache: !isRunning)
         return clonedPath
     }
 
@@ -426,29 +502,140 @@ class WeChatManager: ObservableObject {
         }
     }
 
-    /// 更新克隆应用的 bundle 信息，避免实例互斥
+    /// 更新克隆应用的 bundle 信息并禁用自带 Sparkle 自动更新，避免实例互斥及重签名后的更新死循环
     private func updateBundleMetadata(appPath: String, bundleId: String, displayName: String) -> Bool {
         let plistPath = "\(appPath)/Contents/Info.plist"
-        let task = Process()
-        task.launchPath = "/usr/libexec/PlistBuddy"
-        task.arguments = [
-            "-c", "Set :CFBundleIdentifier \(bundleId)",
-            "-c", "Set :CFBundleName \(displayName)",
-            "-c", "Set :CFBundleDisplayName \(displayName)",
-            plistPath
-        ]
-        task.launch()
-        task.waitUntilExit()
-        return task.terminationStatus == 0
+        let plistURL = URL(fileURLWithPath: plistPath)
+        guard let data = try? Data(contentsOf: plistURL) else {
+            return false
+        }
+        var format: PropertyListSerialization.PropertyListFormat = .xml
+        guard var plist = (try? PropertyListSerialization.propertyList(
+            from: data,
+            options: [],
+            format: &format
+        )) as? [String: Any] else {
+            return false
+        }
+
+        plist["CFBundleIdentifier"] = bundleId
+        plist["CFBundleName"] = displayName
+        plist["CFBundleDisplayName"] = displayName
+
+        // 副本改了 Bundle ID 且为临时签名，Sparkle 自更新无法通过校验，
+        // 还会反复拉起 Updater 触发 lsd 重写 LaunchServices 缓存导致磁盘泄漏
+        plist["SUEnableAutomaticChecks"] = false
+        plist["SUAutomaticallyUpdate"] = false
+        plist["SUAllowsAutomaticUpdates"] = false
+        plist["SUEnableInstallerLauncherService"] = false
+        plist["SUEnableDownloaderService"] = false
+        plist["SUScheduledCheckInterval"] = 0
+        plist.removeValue(forKey: "SUFeedURL")
+
+        guard let updatedData = try? PropertyListSerialization.data(
+            fromPropertyList: plist,
+            format: format,
+            options: 0
+        ) else {
+            return false
+        }
+        do {
+            try updatedData.write(to: plistURL, options: .atomic)
+            return true
+        } catch {
+            return false
+        }
     }
 
-    /// 对克隆应用做 ad-hoc 签名，保证可启动
-    private func signApp(appPath: String) {
+    /// 检查既有副本是否尚未在 Info.plist 中禁用 Sparkle 自动更新
+    private func cloneNeedsSparkleHardening(at appPath: String) -> Bool {
+        let plistPath = "\(appPath)/Contents/Info.plist"
+        guard let data = FileManager.default.contents(atPath: plistPath),
+              let raw = try? PropertyListSerialization.propertyList(from: data, format: nil),
+              let plist = raw as? [String: Any] else {
+            return false
+        }
+        let autoChecksDisabled = (plist["SUEnableAutomaticChecks"] as? Bool) == false
+        let installerDisabled = (plist["SUEnableInstallerLauncherService"] as? Bool) == false
+        return !(autoChecksDisabled && installerDisabled)
+    }
+
+    /// 在用户偏好与沙盒容器中关闭副本的 Sparkle 自动更新，并按需清理残余更新缓存
+    private func disableSparkleAutoUpdate(forBundleId bundleId: String, clearCache: Bool) {
+        let home = NSHomeDirectory()
+        var domains = [bundleId]
+        let containerPrefsDir = "\(home)/Library/Containers/\(bundleId)/Data/Library/Preferences"
+        if FileManager.default.fileExists(atPath: containerPrefsDir) {
+            domains.append("\(containerPrefsDir)/\(bundleId)")
+        }
+
+        for domain in domains {
+            runDefaultsWrite(domain: domain, key: "SUEnableAutomaticChecks", flag: "-bool", value: "false")
+            runDefaultsWrite(domain: domain, key: "SUAutomaticallyUpdate", flag: "-bool", value: "false")
+            runDefaultsWrite(domain: domain, key: "SUScheduledCheckInterval", flag: "-int", value: "0")
+        }
+
+        guard clearCache else { return }
+        let cachePaths = [
+            "\(home)/Library/Caches/\(bundleId)/org.sparkle-project.Sparkle",
+            "\(home)/Library/Containers/\(bundleId)/Data/Library/Caches/org.sparkle-project.Sparkle"
+        ]
+        for path in cachePaths where FileManager.default.fileExists(atPath: path) {
+            try? FileManager.default.removeItem(atPath: path)
+        }
+    }
+
+    private func runDefaultsWrite(domain: String, key: String, flag: String, value: String) {
         let task = Process()
-        task.launchPath = "/usr/bin/codesign"
-        task.arguments = ["--force", "--deep", "--sign", "-", appPath]
-        task.launch()
-        task.waitUntilExit()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/defaults")
+        task.arguments = ["write", domain, key, flag, value]
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+            task.waitUntilExit()
+        } catch {
+            // 偏好写入失败不阻断启动，Info.plist 已做兜底
+        }
+    }
+
+    /// 对克隆应用做 --deep ad-hoc 签名，保证主进程与 WeChatAppEx 等子进程签名身份一致。
+    /// 2026-12-18 实测：只签顶层（不加 --deep）虽能启动并收发消息，但 WeChatAppEx 仍保留
+    /// 原版腾讯 TeamID 签名导致无法拉起，小程序/视频号等内置页面白屏，因此必须使用 --deep。
+    private func signApp(appPath: String) {
+        _ = runCodesign(arguments: ["--force", "--deep", "--sign", "-", appPath])
+    }
+
+    private func runCodesign(arguments: [String]) -> Bool {
+        let task = Process()
+        task.executableURL = URL(fileURLWithPath: "/usr/bin/codesign")
+        task.arguments = arguments
+        task.standardOutput = FileHandle.nullDevice
+        task.standardError = FileHandle.nullDevice
+        do {
+            try task.run()
+            task.waitUntilExit()
+            return task.terminationStatus == 0
+        } catch {
+            return false
+        }
+    }
+
+    /// 清理副本在 Caches / Preferences 下的附属残留，统一移入废纸篓以支持撤销
+    private func trashCloneSidecars(forBundleId bundleId: String) -> [TrashedItem] {
+        guard bundleId != "com.tencent.xinWeChat" else { return [] }
+        let home = NSHomeDirectory()
+        let paths = [
+            "\(home)/Library/Caches/\(bundleId)",
+            "\(home)/Library/Preferences/\(bundleId).plist"
+        ]
+        var trashed: [TrashedItem] = []
+        for path in paths {
+            if let item = moveToTrash(path: path) {
+                trashed.append(item)
+            }
+        }
+        return trashed
     }
 
     /// 获取每个微信实例的数据容器目录
@@ -482,8 +669,8 @@ class WeChatManager: ObservableObject {
         return result
     }
 
-    /// 启动运行态轮询：磁盘扫描放后台线程，结果在主线程发布，避免阻塞界面
-    func startSummaryPolling(interval: TimeInterval = 2.0) {
+    /// 启动运行态轮询：主线程读取运行中的应用列表，磁盘扫描放后台线程，结果在主线程发布
+    func startSummaryPolling(interval: TimeInterval = 5.0) {
         summaryPollingTimer?.invalidate()
         let timer = Timer(timeInterval: interval, repeats: true) { [weak self] _ in
             self?.refreshSummariesNow()
@@ -494,11 +681,15 @@ class WeChatManager: ObservableObject {
     }
 
     func refreshSummariesNow() {
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        runOnMain { [weak self] in
             guard let self else { return }
-            let summaries = self.getRunningInstanceSummaries()
-            DispatchQueue.main.async {
-                self.publishSummaries(summaries)
+            let bundleIds = self.sortedBundleIds(Array(Set(self.getRunningMainWeChatBundleIds())))
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                guard let self else { return }
+                let summaries = self.buildRunningInstanceSummaries(for: bundleIds)
+                DispatchQueue.main.async {
+                    self.publishSummaries(summaries)
+                }
             }
         }
     }
@@ -561,7 +752,11 @@ class WeChatManager: ObservableObject {
     func getRunningInstanceSummaries() -> [RunningInstanceSummary] {
         // 同一 bundleId 跑出多个进程时只算一个窗口，避免重复卡片
         let bundleIds = sortedBundleIds(Array(Set(getRunningMainWeChatBundleIds())))
-        return bundleIds.map { bundleId in
+        return buildRunningInstanceSummaries(for: bundleIds)
+    }
+
+    private func buildRunningInstanceSummaries(for bundleIds: [String]) -> [RunningInstanceSummary] {
+        bundleIds.map { bundleId in
             let wechatFilesPath = "\(NSHomeDirectory())/Library/Containers/\(bundleId)/Data/Documents/xwechat_files"
             let wxidInfo = detectWxidInfo(in: wechatFilesPath)
             let expectedWxid = getExpectedWxid(for: bundleId)
@@ -644,7 +839,9 @@ class WeChatManager: ObservableObject {
     }
 
     func clearLaunchLogs() {
-        launchLogs.removeAll()
+        runOnMain { [weak self] in
+            self?.launchLogs.removeAll()
+        }
     }
 
     /// 导出前重置本机映射（仅清理本机配置，不动微信数据）
@@ -656,8 +853,11 @@ class WeChatManager: ObservableObject {
         UserDefaults.standard.removeObject(forKey: expectedWxidStoreKey)
         ensureAliasDefaults()
         setUndoOperation(.restoreMappings(aliases: aliasesSnapshot, expectedWxids: expectedSnapshot))
-        lastOperationMessage = "已重置本机映射（别名与账号绑定）"
-        return lastOperationMessage
+        let message = "已重置本机映射（别名与账号绑定）"
+        runOnMain { [weak self] in
+            self?.lastOperationMessage = message
+        }
+        return message
     }
 
     /// 清理克隆应用，仅保留最近的 N 个
@@ -684,25 +884,32 @@ class WeChatManager: ObservableObject {
                 deleted.append(clone.path)
                 trashedItems.append(trashed)
             } else {
-                do {
-                    try FileManager.default.removeItem(atPath: clone.path)
-                    deleted.append(clone.path)
-                } catch {
-                    print("删除克隆失败: \(clone.path), error: \(error)")
-                }
+                // 进废纸篓失败绝不降级成永久删除，避免无法撤销
+                print("移入废纸篓失败，已跳过克隆: \(clone.path)")
+                continue
             }
 
-            // 同步清理未运行实例的容器目录，避免残留 multiX 持续显示
+            // 同步清理未运行实例的容器目录（仅移入废纸篓，绝不静默永久删除聊天记录）
             let containerPath = "\(NSHomeDirectory())/Library/Containers/\(clone.bundleId)"
             if FileManager.default.fileExists(atPath: containerPath) {
                 if let trashedContainer = moveToTrash(path: containerPath) {
                     trashedItems.append(trashedContainer)
                 } else {
-                    do {
-                        try FileManager.default.removeItem(atPath: containerPath)
-                    } catch {
-                        print("删除容器失败: \(containerPath), error: \(error)")
-                    }
+                    print("移入废纸篓失败，已保留容器以防丢失聊天记录: \(containerPath)")
+                }
+            }
+            trashedItems.append(contentsOf: trashCloneSidecars(forBundleId: clone.bundleId))
+        }
+
+        // 顺手把历史上克隆/删除失败或强杀留下的残骸移入废纸篓
+        if let entries = try? FileManager.default.contentsOfDirectory(atPath: cloneRootDirectory) {
+            for entry in entries where entry.contains(".app.junk-")
+                || entry.contains(".app.staging.")
+                || entry.contains(".app.old.") {
+                let junkPath = "\(cloneRootDirectory)/\(entry)"
+                if let trashedJunk = moveToTrash(path: junkPath) {
+                    deleted.append(junkPath)
+                    trashedItems.append(trashedJunk)
                 }
             }
         }
@@ -729,8 +936,11 @@ class WeChatManager: ObservableObject {
             saveAliases(aliases)
             saveExpectedWxids(expectedWxids)
             clearUndoOperation()
-            lastOperationMessage = "已撤销：恢复本机映射。"
-            return lastOperationMessage
+            let message = "已撤销：恢复本机映射。"
+            runOnMain { [weak self] in
+                self?.lastOperationMessage = message
+            }
+            return message
         case let .restoreTrashedItems(items, summary):
             var restored = 0
             for item in items {
@@ -739,8 +949,11 @@ class WeChatManager: ObservableObject {
                 }
             }
             clearUndoOperation()
-            lastOperationMessage = "已撤销：恢复 \(restored)/\(items.count) 个项目（原操作：\(summary)）。"
-            return lastOperationMessage
+            let message = "已撤销：恢复 \(restored)/\(items.count) 个项目（原操作：\(summary)）。"
+            runOnMain { [weak self] in
+                self?.lastOperationMessage = message
+            }
+            return message
         }
     }
 
@@ -803,17 +1016,25 @@ class WeChatManager: ObservableObject {
               let clone = readAppVersion(at: clonePath) else {
             return false
         }
-        return source.compare(clone, options: .numeric) == .orderedDescending
+        let shortOrder = source.short.compare(clone.short, options: .numeric)
+        if shortOrder != .orderedSame {
+            return shortOrder == .orderedDescending
+        }
+        if let sourceBuild = source.build, let cloneBuild = clone.build {
+            return sourceBuild.compare(cloneBuild, options: .numeric) == .orderedDescending
+        }
+        return false
     }
 
-    private func readAppVersion(at appPath: String) -> String? {
+    private func readAppVersion(at appPath: String) -> (short: String, build: String?)? {
         let plistPath = "\(appPath)/Contents/Info.plist"
         guard let data = FileManager.default.contents(atPath: plistPath),
               let raw = try? PropertyListSerialization.propertyList(from: data, format: nil),
-              let plist = raw as? [String: Any] else {
+              let plist = raw as? [String: Any],
+              let short = plist["CFBundleShortVersionString"] as? String else {
             return nil
         }
-        return plist["CFBundleShortVersionString"] as? String
+        return (short, plist["CFBundleVersion"] as? String)
     }
 
     private func modificationDate(ofPath path: String) -> Date {
@@ -892,13 +1113,25 @@ class WeChatManager: ObservableObject {
     }
 
     private func setUndoOperation(_ operation: UndoOperation) {
-        pendingUndoOperation = operation
-        canUndoLastAction = true
+        runOnMain { [weak self] in
+            self?.pendingUndoOperation = operation
+            self?.canUndoLastAction = true
+        }
     }
 
     private func clearUndoOperation() {
-        pendingUndoOperation = nil
-        canUndoLastAction = false
+        runOnMain { [weak self] in
+            self?.pendingUndoOperation = nil
+            self?.canUndoLastAction = false
+        }
+    }
+
+    private func runOnMain(_ work: @escaping () -> Void) {
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
     }
 
     private func getExpectedWxid(for bundleId: String) -> String? {
@@ -990,7 +1223,11 @@ class WeChatManager: ObservableObject {
         }
         do {
             if FileManager.default.fileExists(atPath: originalPath) {
-                try FileManager.default.removeItem(atPath: originalPath)
+                // 目标路径已有新目录时，先移入废纸篓而不是永久覆盖删除，防止误抹掉新聊天记录
+                guard moveToTrash(path: originalPath) != nil else {
+                    print("从废纸篓恢复已中止：目标路径已存在且无法移入废纸篓: \(originalPath)")
+                    return false
+                }
             }
             try FileManager.default.moveItem(atPath: trashedPath, toPath: originalPath)
             return true
@@ -1019,22 +1256,38 @@ class WeChatManager: ObservableObject {
             .sorted()
     }
 
+    private func redactDiagnostics(_ raw: String, wxids: [String] = []) -> String {
+        var result = raw.replacingOccurrences(of: NSHomeDirectory(), with: "~")
+        for wxid in Set(wxids) where !wxid.isEmpty {
+            result = result.replacingOccurrences(of: wxid, with: shortWxid(wxid))
+        }
+        return result
+    }
+
     private func buildDiagnosticsReport() -> String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "unknown"
         let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "unknown"
-        let appPath = Bundle.main.bundleURL.path
+        let appPath = redactDiagnostics(Bundle.main.bundleURL.path)
         let count = getRunningWeChatCount()
         let summaries = getRunningInstanceSummaries()
         let paths = getInstanceStoragePaths()
+        let allWxids = summaries.compactMap { $0.activeWxid } + summaries.compactMap { $0.expectedWxid }
+            + paths.compactMap { $0.activeWxid } + paths.compactMap { $0.expectedWxid }
+        let runningLine = summaries.map { summary in
+            let maskedActive = summary.activeWxid.map { shortWxid($0) } ?? "-"
+            let maskedStatus = redactDiagnostics(summary.bindingStatus, wxids: allWxids)
+            return "\(summary.displayName):\(maskedActive)|\(maskedStatus)"
+        }.joined(separator: " ; ")
+        let pathsLine = paths.map { "\($0.appName):\(redactDiagnostics($0.wechatFilesPath))" }.joined(separator: " ; ")
         let lines: [String] = [
             "WeClone Diagnostics",
             "time=\(ISO8601DateFormatter().string(from: Date()))",
             "app=\(appPath)",
             "version=\(version) (\(build))",
             "running_count=\(count)",
-            "running=\(summaries.map { "\($0.displayName):\($0.activeWxid ?? "-")|\($0.bindingStatus)" }.joined(separator: " ; "))",
-            "paths=\(paths.map { "\($0.appName):\($0.wechatFilesPath)" }.joined(separator: " ; "))",
-            "last_operation=\(lastOperationMessage)"
+            "running=\(runningLine)",
+            "paths=\(pathsLine)",
+            "last_operation=\(redactDiagnostics(lastOperationMessage, wxids: allWxids))"
         ]
         return lines.joined(separator: "\n")
     }
@@ -1118,14 +1371,17 @@ class WeChatManager: ObservableObject {
             status: status,
             detail: detail
         )
-        launchLogs.insert(entry, at: 0)
-        if launchLogs.count > 60 {
-            launchLogs = Array(launchLogs.prefix(60))
+        runOnMain { [weak self] in
+            guard let self else { return }
+            self.launchLogs.insert(entry, at: 0)
+            if self.launchLogs.count > 60 {
+                self.launchLogs = Array(self.launchLogs.prefix(60))
+            }
+            self.lastOperationMessage = "\(entry.displayName)：\(status)（\(detail)）"
         }
-        lastOperationMessage = "\(entry.displayName)：\(status)（\(detail)）"
     }
 
-    private func getRunningMainWeChatBundleIds() -> [String] {
+    func getRunningMainWeChatBundleIds() -> [String] {
         NSWorkspace.shared.runningApplications
             .filter(isMainWeChatApp)
             .compactMap { $0.bundleIdentifier }

@@ -45,8 +45,12 @@ rm -rf "$APP_NAME"
 mkdir -p "$MACOS"
 mkdir -p "$RESOURCES"
 
-# 复制可执行文件
-cp "$BUILD_PATH/arm64-apple-macosx/release/WeClone" "$MACOS/"
+# 复制可执行文件（兼容新版 SwiftPM 的 release/ 软链与旧版 arm64-apple-macosx/release/）
+if [ -f "$BUILD_PATH/release/WeClone" ]; then
+    cp "$BUILD_PATH/release/WeClone" "$MACOS/"
+else
+    cp "$BUILD_PATH/arm64-apple-macosx/release/WeClone" "$MACOS/"
+fi
 
 # 复制 Info.plist
 cp Info.plist "$CONTENTS/"

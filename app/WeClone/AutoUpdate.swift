@@ -74,13 +74,13 @@ extension UpdateChecker {
 }
 
 /// 更新专用 URLSession：重定向目标同样过域名白名单，不合规就拒绝跟随。
-final class UpdateRedirectGuard: NSObject, URLSessionDelegate, @unchecked Sendable {
+final class UpdateRedirectGuard: NSObject, URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
     static let session: URLSession = {
         let guardDelegate = UpdateRedirectGuard()
         return URLSession(configuration: .default, delegate: guardDelegate, delegateQueue: nil)
     }()
 
-    func urlSession(
+    @objc func urlSession(
         _ session: URLSession,
         task: URLSessionTask,
         willPerformHTTPRedirection response: HTTPURLResponse,
@@ -470,30 +470,21 @@ final class AutoUpdateController: ObservableObject {
         from url: URL, expectedSize: Int, progress: @escaping (Double) -> Void
     ) async throws -> Data {
         var request = URLRequest(url: url)
-        request.timeoutInterval = 60
+        request.timeoutInterval = 120
         request.setValue(UpdateChecker.userAgent, forHTTPHeaderField: "User-Agent")
-        let (asyncBytes, response) = try await UpdateRedirectGuard.session.bytes(for: request)
+        progress(0.1)
+        // 使用批量 data(for:) 替代逐字节 asyncBytes，避免数百万次 await 与 Date() 调用导致卡顿飙 CPU
+        let (data, response) = try await UpdateRedirectGuard.session.data(for: request)
         guard let http = response as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             throw AutoUpdateError.badResponse
         }
-        var data = Data()
-        data.reserveCapacity(expectedSize > 0 ? expectedSize : 0)
-        var lastReport = Date.distantPast
-        for try await byte in asyncBytes {
-            data.append(byte)
-            // 重定向回退拿不到 asset 元数据（size=0），用绝对上限兜底
-            guard data.count <= Self.downloadSizeCap else {
-                throw AutoUpdateError.sizeMismatch
-            }
-            if Date().timeIntervalSince(lastReport) > 0.2 {
-                lastReport = Date()
-                let fraction = expectedSize > 0 ? Double(data.count) / Double(expectedSize) : 0
-                progress(min(max(fraction, 0), 1))
-            }
+        guard data.count <= Self.downloadSizeCap else {
+            throw AutoUpdateError.sizeMismatch
         }
         guard expectedSize <= 0 || data.count == expectedSize else {
             throw AutoUpdateError.sizeMismatch
         }
+        progress(1.0)
         return data
     }
 
@@ -517,20 +508,86 @@ final class AutoUpdateController: ObservableObject {
         let bundlePath = Bundle.main.bundlePath
         let target = bundlePath.contains("AppTranslocation") ? "/Applications/WeClone.app" : bundlePath
         let parent = (target as NSString).deletingLastPathComponent
+        let qMount = shellSingleQuoted(mountPoint)
+        let qDmg = shellSingleQuoted(dmgFile.path)
+        let qTarget = shellSingleQuoted(target)
+        let qParent = shellSingleQuoted(parent)
         let script = """
         set -e
+        MOUNT=\(qMount)
+        DMG=\(qDmg)
+        TARGET=\(qTarget)
+        PARENT=\(qParent)
+        TMP_NEW="$PARENT/.WeClone.app.new.$$"
+        BACKUP="$PARENT/.WeClone.app.old.$$"
+        CERT_DIR="$PARENT/.WeClone.cert.$$"
+
+        cleanup() {
+            hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
+            rm -rf "$TMP_NEW" "$CERT_DIR" "$DMG" 2>/dev/null || true
+            rmdir "$MOUNT" 2>/dev/null || true
+            # 无论换装成功或校验拒绝，都重新打开 $TARGET，避免应用退出后消失
+            if [ -e "$TARGET" ]; then
+                open "$TARGET" >/dev/null 2>&1 || true
+            fi
+        }
+        trap cleanup EXIT
+
         for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
             pgrep -f "WeClone.app/Contents/MacOS/WeClone" >/dev/null 2>&1 || break
             sleep 0.5
         done
-        mkdir -p "\(mountPoint)"
-        hdiutil attach "\(dmgFile.path)" -nobrowse -readonly -mountpoint "\(mountPoint)" >/dev/null
-        rm -rf "\(target)"
-        cp -R "\(mountPoint)/WeClone.app" "\(parent)/"
-        hdiutil detach "\(mountPoint)" >/dev/null 2>&1 || true
-        rm -f "\(dmgFile.path)"
-        rmdir "\(mountPoint)" 2>/dev/null || true
-        open "\(target)"
+
+        # 先卸载上次可能残留的挂载点，避免 attach 失败
+        hdiutil detach "$MOUNT" >/dev/null 2>&1 || true
+        mkdir -p "$MOUNT"
+        hdiutil attach "$DMG" -nobrowse -readonly -mountpoint "$MOUNT" >/dev/null
+
+        CANDIDATE="$MOUNT/WeClone.app"
+        if [ ! -d "$CANDIDATE" ]; then
+            exit 1
+        fi
+
+        # 校验候选包完整性：允许自签名证书在未受系统信任的机器上触发 CSSMERR_TP_NOT_TRUSTED，
+        # 但拒绝任何签名损坏或内容篡改
+        VERIFY_OUT="$(codesign --verify --deep --strict "$CANDIDATE" 2>&1 || true)"
+        if [ -n "$VERIFY_OUT" ]; then
+            case "$VERIFY_OUT" in
+                *CSSMERR_TP_NOT_TRUSTED*) ;;
+                *) exit 1 ;;
+            esac
+        fi
+
+        # 比对叶证书 SHA-256 指纹（对抗同名证书伪造，且不依赖系统信任锚点）
+        if [ -d "$TARGET" ]; then
+            mkdir -p "$CERT_DIR/cur" "$CERT_DIR/new"
+            (cd "$CERT_DIR/cur" && codesign -d --extract-certificates "$TARGET" >/dev/null 2>&1 || true)
+            (cd "$CERT_DIR/new" && codesign -d --extract-certificates "$CANDIDATE" >/dev/null 2>&1 || true)
+            if [ -f "$CERT_DIR/cur/codesign0" ]; then
+                if [ ! -f "$CERT_DIR/new/codesign0" ]; then
+                    exit 1
+                fi
+                CUR_HASH="$(shasum -a 256 "$CERT_DIR/cur/codesign0" | awk '{print $1}')"
+                NEW_HASH="$(shasum -a 256 "$CERT_DIR/new/codesign0" | awk '{print $1}')"
+                if [ -z "$CUR_HASH" ] || [ "$CUR_HASH" != "$NEW_HASH" ]; then
+                    exit 1
+                fi
+            fi
+        fi
+
+        # 先用 ditto 拷到同级临时目录（保留签名与扩展属性），再原子替换；失败自动回滚旧版
+        rm -rf "$TMP_NEW" "$BACKUP"
+        ditto "$CANDIDATE" "$TMP_NEW"
+        if [ -e "$TARGET" ]; then
+            mv "$TARGET" "$BACKUP"
+        fi
+        if ! mv "$TMP_NEW" "$TARGET"; then
+            if [ -e "$BACKUP" ]; then
+                mv "$BACKUP" "$TARGET" || true
+            fi
+            exit 1
+        fi
+        rm -rf "$BACKUP"
         """
         let process = Process()
         process.executableURL = URL(fileURLWithPath: "/bin/sh")
@@ -538,6 +595,10 @@ final class AutoUpdateController: ObservableObject {
         process.standardOutput = FileHandle.nullDevice
         process.standardError = FileHandle.nullDevice
         try? process.run()
+    }
+
+    private func shellSingleQuoted(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 }
 
