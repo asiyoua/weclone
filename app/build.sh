@@ -52,15 +52,20 @@ else
     EXECUTABLE="$BUILD_PATH/arm64-apple-macosx/release/WeClone"
 fi
 cp "$EXECUTABLE" "$MACOS/"
+# 在正式签名前移除调试信息中的本机源码与构建路径。
+xcrun strip -S "$MACOS/WeClone"
 
 # 复制 Info.plist
 cp Info.plist "$CONTENTS/"
+cp ../LICENSE "$RESOURCES/LICENSE"
 # 资源与所选的可执行文件来自同一批 SwiftPM 产物。
 RESOURCE_BUNDLE="$(dirname "$EXECUTABLE")/WeClone_WeClone.bundle"
 ditto "$RESOURCE_BUNDLE" "$RESOURCES/WeClone_WeClone.bundle"
 
-# 生成图标（优先使用项目根目录 logo.png）
-if [ -f "$ICON_PNG" ]; then
+# 发行包直接使用已发布的图标，无需原始图片或其编辑记录。
+if [ -f "$ICON_ICNS" ]; then
+    cp "$ICON_ICNS" "$RESOURCES/$ICON_ICNS"
+elif [ -f "$ICON_PNG" ]; then
     echo "🎨 正在生成应用图标..."
     rm -rf "$ICONSET_DIR"
     mkdir -p "$ICONSET_DIR"
