@@ -47,13 +47,17 @@ mkdir -p "$RESOURCES"
 
 # 复制可执行文件（兼容新版 SwiftPM 的 release/ 软链与旧版 arm64-apple-macosx/release/）
 if [ -f "$BUILD_PATH/release/WeClone" ]; then
-    cp "$BUILD_PATH/release/WeClone" "$MACOS/"
+    EXECUTABLE="$BUILD_PATH/release/WeClone"
 else
-    cp "$BUILD_PATH/arm64-apple-macosx/release/WeClone" "$MACOS/"
+    EXECUTABLE="$BUILD_PATH/arm64-apple-macosx/release/WeClone"
 fi
+cp "$EXECUTABLE" "$MACOS/"
 
 # 复制 Info.plist
 cp Info.plist "$CONTENTS/"
+# 资源与所选的可执行文件来自同一批 SwiftPM 产物。
+RESOURCE_BUNDLE="$(dirname "$EXECUTABLE")/WeClone_WeClone.bundle"
+ditto "$RESOURCE_BUNDLE" "$RESOURCES/WeClone_WeClone.bundle"
 
 # 生成图标（优先使用项目根目录 logo.png）
 if [ -f "$ICON_PNG" ]; then

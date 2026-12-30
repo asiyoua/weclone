@@ -3,4 +3,5 @@ app/.build/
 app/WeClone.app/
 app/dist/
 *.png
+!app/WeClone/Resources/WeChatPayQR.png
 web/.vercel/

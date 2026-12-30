@@ -43,12 +43,6 @@ class WeChatManager: ObservableObject {
         let unreadable: Bool
     }
 
-    struct CloneCleanupResult {
-        let kept: Int
-        let deletedPaths: [String]
-        let skippedRunning: Int
-    }
-
     private struct TrashedItem {
         let originalPath: String
         let trashedPath: String
@@ -56,7 +50,7 @@ class WeChatManager: ObservableObject {
 
     private enum UndoOperation {
         case restoreMappings(aliases: [String: String], expectedWxids: [String: String])
-        case restoreTrashedItems(items: [TrashedItem], summary: String)
+        case restoreTrashedItems(items: [TrashedItem], ids: Set<String>, aliases: [String: String], expected: [String: String])
     }
 
     private let cloneRootDirectory: String = {
@@ -67,7 +61,6 @@ class WeChatManager: ObservableObject {
         )
         return path
     }()
-    private let defaultPreferredSecondCloneIndex = 2
     private let aliasStoreKey = "weclone.instance.aliases"
     private let expectedWxidStoreKey = "weclone.instance.expected_wxid"
     private let firstRunDoneKey = "weclone.first_run_done"
@@ -102,28 +95,51 @@ class WeChatManager: ObservableObject {
         NSWorkspace.shared.runningApplications.filter(isMainWeChatApp).count
     }
 
-    /// 启动一个新的微信实例
-    func launchNewWeChat() -> Bool {
-        guard let sourceURL = findWeChatApp() else {
-            appendLaunchLog(
-                bundleIdentifier: "com.tencent.xinWeChat",
-                appPath: "/Applications/WeChat.app",
-                status: "失败",
-                detail: "未找到微信应用"
-            )
-            return false
-        }
+    @MainActor
+    var restorableIDs: Set<String> {
+        if case let .restoreTrashedItems(_, ids, _, _) = pendingUndoOperation { return ids }
+        return []
+    }
 
-        let currentCount = getRunningWeChatCount()
-        if currentCount == 0 {
-            return launchApp(at: sourceURL.path, bundleIdentifier: "com.tencent.xinWeChat")
+    /// 「添加微信」专用。与按数量打开不同，不能复用已退出的微信。
+    func addWeChat(reserving ids: Set<String>) -> String {
+        guard let source = findWeChatApp() else { return "未找到微信，请先安装微信。" }
+        guard let (id, path) = createWeChat(source: source, reserving: ids) else {
+            return "添加失败，请检查磁盘空间和应用目录权限。"
         }
+        let name = getInstanceDisplayName(for: id)
+        return launchApp(at: path, bundleIdentifier: id)
+            ? "已添加「\(name)」，请在新窗口登录。"
+            : "已添加「\(name)」，请在列表中点「打开」重试。"
+    }
 
-        let cloneIndex = nextCloneIndexForLaunch()
-        guard let clonedPath = ensureClonedWeChat(sourcePath: sourceURL.path, cloneIndex: cloneIndex) else {
-            return false
+    /// 所有新建入口共用编号检查。应用移走后，原来的聊天数据可能还在。
+    private func createWeChat(source: URL, reserving ids: Set<String>) -> (id: String, path: String)? {
+        let known = Set(listKnownBundleIdentifiers()).union(ids)
+            .union(loadExpectedWxids().keys).union(loadAliases().keys)
+        let number = NewWeChat.nextNumber(knownIDs: known) { index in
+            FileManager.default.fileExists(atPath: "\(cloneRootDirectory)/WeChat\(index).app") ||
+            FileManager.default.fileExists(atPath: "\(NSHomeDirectory())/Library/Containers/com.tencent.xinWeChat.multi\(index)")
         }
-        return launchApp(at: clonedPath, bundleIdentifier: "com.tencent.xinWeChat.multi\(cloneIndex)")
+        guard let number, let path = ensureClonedWeChat(sourcePath: source.path, cloneIndex: number, mode: .add)
+        else { return nil }
+        return ("com.tencent.xinWeChat.multi\(number)", path)
+    }
+
+    /// 菜单栏「再开一个」和「按数量打开」优先复用未运行的微信。
+    func launchNewWeChat(reserving ids: Set<String>) -> String? {
+        let unavailable = Set(getRunningMainWeChatBundleIds()).union(ids)
+        let installed = listCloneApps().compactMap { app -> Int? in
+            guard let number = WeChatMaintenance.cloneNumber(app.bundleId),
+                  app.path == "\(cloneRootDirectory)/WeChat\(number).app" else { return nil }
+            return number
+        }
+        if let id = NewWeChat.idleID(installedClones: installed, excluding: unavailable) {
+            return launchInstance(for: id) ? id : nil
+        }
+        guard let source = findWeChatApp(),
+              let (id, path) = createWeChat(source: source, reserving: unavailable) else { return nil }
+        return launchApp(at: path, bundleIdentifier: id) ? id : nil
     }
 
     /// 启动指定路径的应用
@@ -177,6 +193,42 @@ class WeChatManager: ObservableObject {
             .forEach { $0.terminate() }
     }
 
+    /// 点「打开」时复查进程，避免轮询间隙把刚启动的微信当成重启目标。
+    func openInstance(bundleId: String) -> String {
+        let name = getInstanceDisplayName(for: bundleId)
+        guard !getRunningMainWeChatBundleIds().contains(bundleId) else {
+            return "「\(name)」已在运行。"
+        }
+        return launchInstance(for: bundleId)
+            ? "已请求打开「\(name)」。"
+            : "无法打开「\(name)」，请检查微信是否已安装。"
+    }
+
+    /// 勾选的微信可能已退出列表或被其他入口打开，不能用别的微信代替它。
+    func openSelected(_ ids: [String]) -> String {
+        var opened = 0
+        var failed: [String] = []
+        let available = Set(listKnownBundleIdentifiers())
+        for id in ids where !getRunningMainWeChatBundleIds().contains(id) {
+            if available.contains(id), launchInstance(for: id) {
+                opened += 1
+            } else {
+                failed.append(getInstanceDisplayName(for: id))
+            }
+        }
+        if !failed.isEmpty { return "\(failed.joined(separator: "、")) 打开失败，请刷新后重试。" }
+        return opened == 0 ? "所选微信已在运行。" : "已请求打开 \(opened) 个微信。"
+    }
+
+    /// 只激活选中的微信主进程。若刚退出，不另开一个微信。
+    @MainActor
+    func activateInstance(bundleId: String) -> Bool {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: bundleId)
+        guard let app = apps.first(where: isMainWeChatApp) else { return false }
+        if app.isHidden { app.unhide() }
+        return app.activate(options: [.activateAllWindows])
+    }
+
     /// 重启单个实例：运行中先退出，进程结束后再按原样开回来
     func relaunchInstance(bundleId: String) -> String {
         let name = getInstanceDisplayName(for: bundleId)
@@ -198,44 +250,109 @@ class WeChatManager: ObservableObject {
         if launchInstance(for: bundleId) {
             return "\(name)：已发起重启。"
         }
-        return "\(name)：重启失败，没有找到可启动的副本。"
+        return "\(name)：重启失败，请检查微信是否已安装。"
     }
 
-    /// 删除一个副本窗口：副本应用与数据容器一起进废纸篓，并清掉名称与账号记忆
-    func deleteInstance(bundleId: String) -> String {
-        guard bundleId != "com.tencent.xinWeChat" else {
-            return "微信主程序不能在这里删除。"
+    /// 仅向当前副本发出一次正常退出请求。取消、超时或有同名的其他程序时保留文件。
+    private func quitForRemoval(id: String, program: String) -> Bool {
+        let apps = NSRunningApplication.runningApplications(withBundleIdentifier: id).filter(isMainWeChatApp)
+        if apps.isEmpty { return true }
+        guard apps.count == 1, let app = apps.first,
+              app.bundleURL?.resolvingSymlinksInPath().path == URL(fileURLWithPath: program).resolvingSymlinksInPath().path,
+              app.terminate() else { return false }
+        let deadline = Date().addingTimeInterval(8)
+        while !app.isTerminated && Date() < deadline {
+            Thread.sleep(forTimeInterval: 0.15)
         }
-        if getRunningMainWeChatBundleIds().contains(bundleId) {
-            return "这个微信窗口还在运行，先退出再删除。"
-        }
+        return app.isTerminated
+    }
 
-        let name = getInstanceDisplayName(for: bundleId)
-        var trashedItems: [TrashedItem] = []
-        if let index = cloneIndex(fromBundleId: bundleId) {
-            let clonePath = "\(cloneRootDirectory)/WeChat\(index).app"
-            if let trashed = moveToTrash(path: clonePath) {
-                trashedItems.append(trashed)
+    /// 退出前后都要核对选择时的程序、备注与登录账号，不能把后来登录的微信一并移除。
+    func performMaintenance(_ request: WeChatMaintenance) -> String {
+        let source = request.action == .repair ? findWeChatApp() : nil
+        var moved: [TrashedItem] = []
+        var removed = Set<String>()
+        let aliases = loadAliases()
+        let expected = loadExpectedWxids()
+        var completed: [String] = []
+        var failed: [String] = []
+        var didNotQuit: String?
+        let order = sortedBundleIds(Array(Set(listKnownBundleIdentifiers())))
+
+        for item in request.targets {
+            let id = item.bundleIdentifier
+            guard let index = WeChatMaintenance.cloneNumber(id) else { continue }
+            let program = "\(cloneRootDirectory)/WeChat\(index).app"
+            func matchesSelection() -> Bool {
+                let account = detectWxidInfo(in: item.wechatFilesPath)
+                return readBundleIdentifier(fromAppPath: program) == id &&
+                    account.activeWxid == item.activeWxid && account.wxidCount == item.wxidCount &&
+                    account.unreadable == item.unreadable &&
+                    WeChatNames.make(orderedIDs: order, aliases: loadAliases())[id] == item.appName &&
+                    getExpectedWxid(for: id) == item.expectedWxid
             }
+            if request.quitBeforeRemoval == id {
+                guard matchesSelection() else {
+                    failed.append(item.appName)
+                    continue
+                }
+                guard quitForRemoval(id: id, program: program) else {
+                    didNotQuit = item.appName
+                    continue
+                }
+            }
+            if request.action == .remove { cloneWriteLock.lock() }
+            defer { if request.action == .remove { cloneWriteLock.unlock() } }
+            guard matchesSelection(), !getRunningMainWeChatBundleIds().contains(id) else {
+                failed.append(item.appName)
+                continue
+            }
+            switch request.action {
+            case .repair:
+                guard let source, ensureClonedWeChat(sourcePath: source.path, cloneIndex: index,
+                                                     mode: .repair) != nil else {
+                    failed.append(item.appName)
+                    continue
+                }
+            case .remove:
+                guard let app = moveToTrash(path: program) else {
+                    failed.append(item.appName)
+                    continue
+                }
+                let data = "\(NSHomeDirectory())/Library/Containers/\(id)"
+                if FileManager.default.fileExists(atPath: data) {
+                    guard let container = moveToTrash(path: data) else {
+                        if !restoreFromTrash(trashedPath: app.trashedPath, originalPath: app.originalPath) {
+                            moved.append(app)
+                            removed.insert(id)
+                        }
+                        failed.append(item.appName)
+                        continue
+                    }
+                    moved.append(container)
+                }
+                moved.append(contentsOf: trashCloneSidecars(forBundleId: id))
+                moved.append(app)
+                removed.insert(id)
+            }
+            completed.append(item.appName)
         }
-        let containerPath = "\(NSHomeDirectory())/Library/Containers/\(bundleId)"
-        if let trashed = moveToTrash(path: containerPath) {
-            trashedItems.append(trashed)
-        }
-        trashedItems.append(contentsOf: trashCloneSidecars(forBundleId: bundleId))
 
-        var aliases = loadAliases()
-        aliases.removeValue(forKey: bundleId)
-        saveAliases(aliases)
-        var expected = loadExpectedWxids()
-        expected.removeValue(forKey: bundleId)
-        saveExpectedWxids(expected)
-
-        guard !trashedItems.isEmpty else {
-            return "没有找到这个窗口的副本内容，可能已经删过了。"
+        if !moved.isEmpty {
+            saveAliases(loadAliases().filter { !removed.contains($0.key) })
+            saveExpectedWxids(loadExpectedWxids().filter { !removed.contains($0.key) })
+            setUndoOperation(.restoreTrashedItems(items: moved, ids: removed,
+                aliases: aliases.filter { removed.contains($0.key) },
+                expected: expected.filter { removed.contains($0.key) }))
         }
-        setUndoOperation(.restoreTrashedItems(items: trashedItems, summary: "已删除窗口（可撤销）"))
-        return "已删除 \(name)：副本与数据目录进了废纸篓，可在维护页撤销。"
+        var results: [String] = []
+        if let name = didNotQuit { results.append("「\(name)」未能退出，未删除。请先退出这个微信再试。") }
+        if !completed.isEmpty {
+            let names = completed.joined(separator: "、")
+            results.append(request.action == .repair ? "已修复 \(names)。" : "已将 \(names) 和本机聊天数据移到废纸篓。")
+        }
+        if !failed.isEmpty { results.append("\(failed.joined(separator: "、")) 操作失败，请刷新后重试。") }
+        return results.joined()
     }
 
     /// 副本是否需要重建（落后于原版微信，或尚未禁用自带 Sparkle 自动更新）
@@ -279,40 +396,62 @@ class WeChatManager: ObservableObject {
         }
     }
 
-    /// 递归统计目录的磁盘占用（字节）。目录不存在或不可读返回 nil。
-    /// 只统计普通文件的实际占块大小，符号链接不展开；耗时与文件数成正比，调用方须放在后台线程。
-    func directorySize(_ path: String) -> Int64? {
-        let fileManager = FileManager.default
-        guard fileManager.fileExists(atPath: path),
-              let enumerator = fileManager.enumerator(atPath: path) else {
-            return nil
+    /// 只计普通文件的分配块。微信常将同一附件硬链接到多个目录，每个账号内只计一次。
+    static func directorySize(_ path: String) -> Int64? {
+        struct FileID: Hashable {
+            let device: dev_t
+            let inode: ino_t
         }
+        var info = stat()
+        guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR else { return nil }
+        var incomplete = false
+        let root = URL(fileURLWithPath: path, isDirectory: true)
+        guard let entries = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [],
+            errorHandler: { _, error in
+                let failure = error as NSError
+                if failure.domain == NSCocoaErrorDomain && failure.code == NSFileReadNoSuchFileError { return true }
+                incomplete = true
+                return false
+            }) else { return nil }
+
+        var seen = Set<FileID>()
         var total: Int64 = 0
-        let baseURL = URL(fileURLWithPath: path)
-        while let relative = enumerator.nextObject() as? String {
-            let url = baseURL.appendingPathComponent(relative)
-            guard let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .totalFileAllocatedSizeKey, .fileAllocatedSizeKey]),
-                  values.isRegularFile == true else {
+        for case let file as URL in entries {
+            guard lstat(file.path, &info) == 0 else {
+                // 微信可能在扫描途中移走临时文件，其他错误不能当成 0 字节。
+                if errno == ENOENT { continue }
+                return nil
+            }
+            guard info.st_mode & S_IFMT == S_IFREG else { continue }
+            if info.st_nlink > 1, !seen.insert(FileID(device: info.st_dev, inode: info.st_ino)).inserted {
                 continue
             }
-            total += Int64(values.totalFileAllocatedSize ?? values.fileAllocatedSize ?? 0)
+            total += info.st_blocks * 512
         }
-        return total
+        return incomplete ? nil : total
     }
 
     /// 启动指定数量的微信（总数）
-    func launchWeChatUpTo(_ targetCount: Int) {
-        let currentCount = getRunningWeChatCount()
-        let needed = max(0, targetCount - currentCount)
-
+    func launchWeChatUpTo(_ targetCount: Int, reserving ids: Set<String>) {
+        // open 返回时进程可能还没出现，已发出请求的微信也要计入本批次。
+        var pending = Set<String>()
+        let needed = max(0, targetCount - getRunningWeChatCount())
         for _ in 0..<needed {
-            _ = launchNewWeChat()
-            Thread.sleep(forTimeInterval: 0.6)
+            let active = Set(getRunningMainWeChatBundleIds()).union(pending)
+            guard active.count < targetCount,
+                  let id = launchNewWeChat(reserving: ids.union(pending)) else { break }
+            pending.insert(id)
+            if active.count + 1 < targetCount { Thread.sleep(forTimeInterval: 0.6) }
         }
     }
 
-    /// 确保指定序号的微信克隆存在，若原版更新则自动同步
-    private func ensureClonedWeChat(sourcePath: String, cloneIndex: Int) -> String? {
+    private enum CloneMode { case open, add, repair }
+    private let cloneWriteLock = NSLock()
+
+    /// 主窗口与菜单栏可能同时请求同一编号，串行处理程序包的写入。
+    private func ensureClonedWeChat(sourcePath: String, cloneIndex: Int, mode: CloneMode = .open) -> String? {
+        cloneWriteLock.lock()
+        defer { cloneWriteLock.unlock() }
         let clonedPath = "\(cloneRootDirectory)/WeChat\(cloneIndex).app"
         let bundleId = "com.tencent.xinWeChat.multi\(cloneIndex)"
 
@@ -320,7 +459,9 @@ class WeChatManager: ObservableObject {
         let existingExists = FileManager.default.fileExists(atPath: clonedPath)
         var canFallbackToExisting = false
 
-        if existingExists {
+        if mode == .add && (isRunning || existingExists) { return nil }
+        if mode == .repair && (isRunning || !existingExists) { return nil }
+        if existingExists && mode == .open {
             if isRunning {
                 disableSparkleAutoUpdate(forBundleId: bundleId, clearCache: false)
                 return clonedPath
@@ -396,10 +537,14 @@ class WeChatManager: ObservableObject {
             return nil
         }
 
-        signApp(appPath: stagingPath)
+        let signed = signApp(appPath: stagingPath)
+        if mode != .open && (!signed || getRunningMainWeChatBundleIds().contains(bundleId)) {
+            try? fm.removeItem(atPath: stagingPath)
+            return nil
+        }
 
         do {
-            if fm.fileExists(atPath: clonedPath) {
+            if mode != .add && fm.fileExists(atPath: clonedPath) {
                 try fm.moveItem(atPath: clonedPath, toPath: backupPath)
             }
             do {
@@ -433,51 +578,6 @@ class WeChatManager: ObservableObject {
 
         disableSparkleAutoUpdate(forBundleId: bundleId, clearCache: !isRunning)
         return clonedPath
-    }
-
-    /// 把未运行的旧副本重建为写时复制克隆，回收完整拷贝占用的空间。
-    /// 副本只是入口，重建不影响任何账号数据；运行中的副本不动。
-    func rebuildStoppedClones() -> String {
-        let running = Set(getRunningMainWeChatBundleIds())
-        let clones = listCloneApps()
-        guard let source = findWeChatApp() else {
-            return "未找到原版微信，无法重建。"
-        }
-        guard !clones.isEmpty else {
-            return "没有可重建的副本。"
-        }
-
-        var rebuilt = 0
-        var skippedRunning = 0
-        var failed = 0
-        for clone in clones {
-            if running.contains(clone.bundleId) {
-                skippedRunning += 1
-                continue
-            }
-            guard let index = cloneIndex(fromBundleId: clone.bundleId) else {
-                continue
-            }
-            do {
-                try FileManager.default.removeItem(atPath: clone.path)
-            } catch {
-                failed += 1
-                continue
-            }
-            if ensureClonedWeChat(sourcePath: source.path, cloneIndex: index) != nil {
-                rebuilt += 1
-            } else {
-                failed += 1
-            }
-        }
-
-        if rebuilt == 0 && skippedRunning == 0 && failed == 0 {
-            return "没有可重建的副本。"
-        }
-        var parts: [String] = ["已重建 \(rebuilt) 个副本"]
-        if skippedRunning > 0 { parts.append("跳过运行中 \(skippedRunning) 个") }
-        if failed > 0 { parts.append("失败 \(failed) 个") }
-        return parts.joined(separator: "，") + "。"
     }
 
     /// 用 APFS 写时复制克隆应用包：整树瞬时完成，实际新增磁盘占用远小于完整拷贝。
@@ -602,8 +702,8 @@ class WeChatManager: ObservableObject {
     /// 对克隆应用做 --deep ad-hoc 签名，保证主进程与 WeChatAppEx 等子进程签名身份一致。
     /// 2026-12-18 实测：只签顶层（不加 --deep）虽能启动并收发消息，但 WeChatAppEx 仍保留
     /// 原版腾讯 TeamID 签名导致无法拉起，小程序/视频号等内置页面白屏，因此必须使用 --deep。
-    private func signApp(appPath: String) {
-        _ = runCodesign(arguments: ["--force", "--deep", "--sign", "-", appPath])
+    private func signApp(appPath: String) -> Bool {
+        runCodesign(arguments: ["--force", "--deep", "--sign", "-", appPath])
     }
 
     private func runCodesign(arguments: [String]) -> Bool {
@@ -643,10 +743,11 @@ class WeChatManager: ObservableObject {
         var result: [InstanceStoragePath] = []
         let uniqueBundleIds = sortedBundleIds(Array(Set(listKnownBundleIdentifiers())))
         ensureAliasDefaults()
+        let names = WeChatNames.make(orderedIDs: uniqueBundleIds, aliases: loadAliases())
         for bundleId in uniqueBundleIds {
             let containerPath = "\(NSHomeDirectory())/Library/Containers/\(bundleId)"
             let wechatFilesPath = "\(containerPath)/Data/Documents/xwechat_files"
-            let appName = getInstanceDisplayName(for: bundleId)
+            let appName = names[bundleId] ?? "微信"
             let wxidInfo = detectWxidInfo(in: wechatFilesPath)
             let expectedWxid = getExpectedWxid(for: bundleId)
             result.append(
@@ -733,8 +834,8 @@ class WeChatManager: ObservableObject {
 
     private func addMismatchNotification(for summary: RunningInstanceSummary) {
         let content = UNMutableNotificationContent()
-        content.title = "WeClone 串号提醒"
-        content.body = "「\(summary.displayName)」现在登录的是 \(shortWxid(summary.activeWxid))，记住的却是 \(shortWxid(summary.expectedWxid))，发消息前注意别串号。"
+        content.title = "微信账号不一致"
+        content.body = "「\(summary.displayName)」登录的账号与常用账号不同，请在发消息前确认。"
         content.sound = .default
         let request = UNNotificationRequest(
             identifier: "weclone.mismatch.\(summary.bundleIdentifier)",
@@ -792,15 +893,36 @@ class WeChatManager: ObservableObject {
         saveExpectedWxids(store)
     }
 
+    private var rememberedBundleIds: [String] {
+        sortedBundleIds(Array(loadExpectedWxids().keys))
+    }
+
+    var rememberedWindowNames: [String] {
+        rememberedBundleIds.map { getInstanceDisplayName(for: $0) }
+    }
+
+    /// 一起打开常用账号时，已打开的微信保持原状。
+    func openFavorites() -> String {
+        let ids = rememberedBundleIds
+        guard !ids.isEmpty else { return "请先在「微信多开」中设为常用。" }
+        let running = Set(getRunningMainWeChatBundleIds())
+        let unopened = ids.filter { !running.contains($0) }
+        guard !unopened.isEmpty else { return "常用账号都已打开。" }
+        return unopened.map { openInstance(bundleId: $0) }.joined(separator: " ")
+    }
+
     /// 按已绑定实例重启，避免运行态混乱（不自动改账号，仅重建实例入口顺序）
-    func relaunchByBindings() -> String {
-        let boundBundleIds = sortedBundleIds(Array(loadExpectedWxids().keys))
+    func relaunchByBindings(allowClosing: Bool) -> String {
+        let boundBundleIds = rememberedBundleIds
         guard !boundBundleIds.isEmpty else {
-            return "未配置任何绑定，无法按绑定修正。"
+            return "登录微信后，在「微信多开」中点「设为常用」。"
         }
 
-        closeAllWeChat()
-        Thread.sleep(forTimeInterval: 1.0)
+        if !getRunningMainWeChatBundleIds().isEmpty {
+            guard allowClosing else { return "已有微信在运行，请确认是否要退出并重开。" }
+            closeAllWeChat()
+            Thread.sleep(forTimeInterval: 1.0)
+        }
 
         var launched: [String] = []
         var failed: [String] = []
@@ -814,9 +936,9 @@ class WeChatManager: ObservableObject {
         }
 
         if failed.isEmpty {
-            return "已按绑定重启：\(launched.joined(separator: "、"))"
+            return "已请求打开：\(launched.joined(separator: "、"))"
         }
-        return "部分重启失败，成功：\(launched.joined(separator: "、"))；失败：\(failed.joined(separator: "、"))"
+        return "部分窗口打开失败，已请求打开：\(launched.joined(separator: "、"))；失败：\(failed.joined(separator: "、"))"
     }
 
     /// 将当前运行实例按当前活跃 wxid 一键绑定（默认最多绑定前两个）
@@ -826,7 +948,7 @@ class WeChatManager: ObservableObject {
             .filter { ($0.activeWxid ?? "").isEmpty == false }
 
         guard !running.isEmpty else {
-            return "未识别到可绑定的运行实例。"
+            return "尚未识别到账号，请先登录微信。"
         }
 
         let selected = Array(running.prefix(normalizedLimit))
@@ -834,8 +956,8 @@ class WeChatManager: ObservableObject {
             bindExpectedWxid(item.activeWxid, for: item.bundleIdentifier)
         }
 
-        let mappedNames = selected.map { "\($0.displayName)→\($0.activeWxid ?? "-")" }
-        return "已绑定 \(selected.count) 个微信：\(mappedNames.joined(separator: "、"))"
+        let names = selected.map(\.displayName).joined(separator: "、")
+        return "已将 \(names) 设为常用。"
     }
 
     func clearLaunchLogs() {
@@ -853,77 +975,11 @@ class WeChatManager: ObservableObject {
         UserDefaults.standard.removeObject(forKey: expectedWxidStoreKey)
         ensureAliasDefaults()
         setUndoOperation(.restoreMappings(aliases: aliasesSnapshot, expectedWxids: expectedSnapshot))
-        let message = "已重置本机映射（别名与账号绑定）"
+        let message = "已清空备注和常用账号。"
         runOnMain { [weak self] in
             self?.lastOperationMessage = message
         }
         return message
-    }
-
-    /// 清理克隆应用，仅保留最近的 N 个
-    func cleanupClones(keepRecentCount: Int) -> CloneCleanupResult {
-        let keep = max(0, keepRecentCount)
-        let clones = listCloneApps()
-        let sorted = clones.sorted { lhs, rhs in
-            lhs.modifiedAt > rhs.modifiedAt
-        }
-        let runningBundleIds = Set(getRunningMainWeChatBundleIds())
-
-        let toDelete = sorted.dropFirst(keep)
-        var deleted: [String] = []
-        var skippedRunning = 0
-        var trashedItems: [TrashedItem] = []
-
-        for clone in toDelete {
-            if runningBundleIds.contains(clone.bundleId) {
-                skippedRunning += 1
-                continue
-            }
-
-            if let trashed = moveToTrash(path: clone.path) {
-                deleted.append(clone.path)
-                trashedItems.append(trashed)
-            } else {
-                // 进废纸篓失败绝不降级成永久删除，避免无法撤销
-                print("移入废纸篓失败，已跳过克隆: \(clone.path)")
-                continue
-            }
-
-            // 同步清理未运行实例的容器目录（仅移入废纸篓，绝不静默永久删除聊天记录）
-            let containerPath = "\(NSHomeDirectory())/Library/Containers/\(clone.bundleId)"
-            if FileManager.default.fileExists(atPath: containerPath) {
-                if let trashedContainer = moveToTrash(path: containerPath) {
-                    trashedItems.append(trashedContainer)
-                } else {
-                    print("移入废纸篓失败，已保留容器以防丢失聊天记录: \(containerPath)")
-                }
-            }
-            trashedItems.append(contentsOf: trashCloneSidecars(forBundleId: clone.bundleId))
-        }
-
-        // 顺手把历史上克隆/删除失败或强杀留下的残骸移入废纸篓
-        if let entries = try? FileManager.default.contentsOfDirectory(atPath: cloneRootDirectory) {
-            for entry in entries where entry.contains(".app.junk-")
-                || entry.contains(".app.staging.")
-                || entry.contains(".app.old.") {
-                let junkPath = "\(cloneRootDirectory)/\(entry)"
-                if let trashedJunk = moveToTrash(path: junkPath) {
-                    deleted.append(junkPath)
-                    trashedItems.append(trashedJunk)
-                }
-            }
-        }
-
-        if !trashedItems.isEmpty {
-            let summary = "已清理 \(deleted.count) 个克隆（可撤销）"
-            setUndoOperation(.restoreTrashedItems(items: trashedItems, summary: summary))
-        }
-
-        return CloneCleanupResult(
-            kept: min(keep, sorted.count),
-            deletedPaths: deleted,
-            skippedRunning: skippedRunning
-        )
     }
 
     func undoLastOperation() -> String {
@@ -936,20 +992,30 @@ class WeChatManager: ObservableObject {
             saveAliases(aliases)
             saveExpectedWxids(expectedWxids)
             clearUndoOperation()
-            let message = "已撤销：恢复本机映射。"
+            let message = "已恢复备注和常用账号。"
             runOnMain { [weak self] in
                 self?.lastOperationMessage = message
             }
             return message
-        case let .restoreTrashedItems(items, summary):
-            var restored = 0
+        case let .restoreTrashedItems(items, ids, aliases, expected):
+            guard ids.isDisjoint(with: getRunningMainWeChatBundleIds()),
+                  !items.contains(where: { FileManager.default.fileExists(atPath: $0.originalPath) }) else {
+                return "原位置已有新的微信或数据。已保留废纸篓中的文件，没有覆盖新数据。"
+            }
+            var pending: [TrashedItem] = []
             for item in items {
-                if restoreFromTrash(trashedPath: item.trashedPath, originalPath: item.originalPath) {
-                    restored += 1
+                if !restoreFromTrash(trashedPath: item.trashedPath, originalPath: item.originalPath) {
+                    pending.append(item)
                 }
             }
+            if !pending.isEmpty {
+                setUndoOperation(.restoreTrashedItems(items: pending, ids: ids, aliases: aliases, expected: expected))
+                return "有 \(pending.count) 项未恢复，可再次点「撤销」。"
+            }
+            saveAliases(loadAliases().merging(aliases) { current, _ in current })
+            saveExpectedWxids(loadExpectedWxids().merging(expected) { current, _ in current })
             clearUndoOperation()
-            let message = "已撤销：恢复 \(restored)/\(items.count) 个项目（原操作：\(summary)）。"
+            let message = "已恢复移除的微信和本机数据。"
             runOnMain { [weak self] in
                 self?.lastOperationMessage = message
             }
@@ -961,7 +1027,7 @@ class WeChatManager: ObservableObject {
         let report = buildDiagnosticsReport()
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(report, forType: .string)
-        return "诊断信息已复制，可直接粘贴发我或发给其他人排查。"
+        return "已复制诊断信息，分享前请检查备注和路径。"
     }
 
     func resolveFirstRunState() -> FirstRunState {
@@ -985,7 +1051,6 @@ class WeChatManager: ObservableObject {
     private struct CloneAppInfo {
         let path: String
         let bundleId: String
-        let modifiedAt: Date
     }
 
     private func listCloneApps() -> [CloneAppInfo] {
@@ -995,8 +1060,7 @@ class WeChatManager: ObservableObject {
             }
             return CloneAppInfo(
                 path: path,
-                bundleId: bundleId,
-                modifiedAt: modificationDate(ofPath: path)
+                bundleId: bundleId
             )
         }
     }
@@ -1069,16 +1133,10 @@ class WeChatManager: ObservableObject {
 
     private func getInstanceDisplayName(for bundleId: String) -> String {
         let aliases = loadAliases()
-        if let alias = aliases[bundleId]?.trimmingCharacters(in: .whitespacesAndNewlines), !alias.isEmpty {
-            return alias
-        }
-        if bundleId == "com.tencent.xinWeChat" {
-            return "微信"
-        }
-        if let index = cloneIndex(fromBundleId: bundleId) {
-            return "微信\(index)"
-        }
-        return bundleId
+        if let name = aliases[bundleId]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !name.isEmpty { return name }
+        let order = sortedBundleIds(Array(Set(listKnownBundleIdentifiers() + [bundleId])))
+        return WeChatNames.make(orderedIDs: order, aliases: aliases)[bundleId] ?? "微信"
     }
 
     private func ensureAliasDefaults() {
@@ -1222,13 +1280,7 @@ class WeChatManager: ObservableObject {
             return false
         }
         do {
-            if FileManager.default.fileExists(atPath: originalPath) {
-                // 目标路径已有新目录时，先移入废纸篓而不是永久覆盖删除，防止误抹掉新聊天记录
-                guard moveToTrash(path: originalPath) != nil else {
-                    print("从废纸篓恢复已中止：目标路径已存在且无法移入废纸篓: \(originalPath)")
-                    return false
-                }
-            }
+            guard !FileManager.default.fileExists(atPath: originalPath) else { return false }
             try FileManager.default.moveItem(atPath: trashedPath, toPath: originalPath)
             return true
         } catch {
@@ -1385,39 +1437,6 @@ class WeChatManager: ObservableObject {
         NSWorkspace.shared.runningApplications
             .filter(isMainWeChatApp)
             .compactMap { $0.bundleIdentifier }
-    }
-
-    /// 第二个微信固定使用 multi2，保证双开目录长期稳定
-    private func nextCloneIndexForLaunch() -> Int {
-        let runningBundleIds = Set(getRunningMainWeChatBundleIds())
-        let preferredIndex = preferredSecondCloneIndex()
-        let preferredBundleId = "com.tencent.xinWeChat.multi\(preferredIndex)"
-        if !runningBundleIds.contains(preferredBundleId) {
-            return preferredIndex
-        }
-
-        var index = preferredIndex + 1
-        while runningBundleIds.contains("com.tencent.xinWeChat.multi\(index)") {
-            index += 1
-        }
-        return index
-    }
-
-    /// 优先沿用已有实例编号，避免用户反复重新登录不同目录
-    private func preferredSecondCloneIndex() -> Int {
-        let runningMultiIndexes = getRunningMainWeChatBundleIds()
-            .compactMap { cloneIndex(fromBundleId: $0) }
-        if let runningFirst = runningMultiIndexes.sorted().first {
-            return runningFirst
-        }
-
-        let existingMultiIndexes = listCloneApps()
-            .compactMap { cloneIndex(fromBundleId: $0.bundleId) }
-        if let existingFirst = existingMultiIndexes.sorted().first {
-            return existingFirst
-        }
-
-        return defaultPreferredSecondCloneIndex
     }
 
     private func cloneIndex(fromBundleId bundleId: String) -> Int? {

@@ -1,56 +1,36 @@
 import SwiftUI
 
+/// 首次使用和日后查阅共用「使用帮助」里的三个步骤。
 struct OnboardingView: View {
-    let dismiss: () -> Void
+    let openWindows: () -> Void
 
     var body: some View {
-        VStack(spacing: 28) {
-            Spacer()
-
-            BrandLogoView(size: 72)
-
-            VStack(spacing: 4) {
-                Text("欢迎使用 WeClone")
-                    .font(.system(size: 24, weight: .bold))
-                Text("轻松实现微信多开，稳定不串号")
-                    .font(.system(size: 14))
-                    .foregroundColor(.secondary)
-            }
-
-            VStack(alignment: .leading, spacing: 18) {
-                stepRow(number: 1, title: "再开一个微信", desc: "点击按钮，自动创建第二个微信窗口")
-                stepRow(number: 2, title: "扫码登录", desc: "用另一个手机微信扫码登录第二个账号")
-                stepRow(number: 3, title: "记住账号", desc: "绑定后下次启动自动对应，不会串号")
+        SettingsGroup(title: "如何同时使用两个微信？") {
+            step(1, "在「微信多开」点第一行的「打开」，再点右上角的「添加微信」。")
+            SettingsDivider()
+            step(2, "在两个窗口分别扫码登录不同的微信账号。")
+            SettingsDivider()
+            step(3, "想下次一起打开，就把两个账号都设为常用。")
+            HStack {
+                Spacer()
+                Button("前往微信多开", action: openWindows)
+                    .buttonStyle(.borderedProminent)
             }
             .padding(.horizontal, 16)
-
-            Spacer()
-
-            Button("开始使用") {
-                dismiss()
-            }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.large)
-            .frame(width: 200)
+            .padding(.bottom, 12)
         }
-        .padding(32)
-        .frame(width: 440, height: 500)
     }
 
-    private func stepRow(number: Int, title: String, desc: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
+    private func step(_ number: Int, _ text: String) -> some View {
+        HStack(spacing: 10) {
             Text("\(number)")
-                .font(.system(size: 15, weight: .bold, design: .rounded))
-                .foregroundColor(.white)
-                .frame(width: 28, height: 28)
-                .background(Circle().fill(Color.accentColor))
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.system(size: 14, weight: .semibold))
-                Text(desc)
-                    .font(.system(size: 12))
-                    .foregroundColor(.secondary)
-            }
+                .font(.system(size: 12, weight: .semibold, design: .rounded))
+                .foregroundStyle(Color.accentColor)
+                .frame(width: 22, height: 22)
+                .background(Color.accentColor.opacity(0.11), in: Circle())
+            Text(text).fixedSize(horizontal: false, vertical: true)
         }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
     }
 }

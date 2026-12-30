@@ -37,7 +37,7 @@ struct ContentView: View {
             Divider()
 
             Button(action: {
-                _ = weChatManager.launchNewWeChat()
+                _ = weChatManager.launchNewWeChat(reserving: weChatManager.restorableIDs)
                 dismiss()
             }) {
                 Label("再开一个微信", systemImage: "plus.circle.fill")
@@ -58,7 +58,7 @@ struct ContentView: View {
                 Spacer()
                 Button("开始") {
                     if let count = Int(targetCount), count > 0 {
-                        weChatManager.launchWeChatUpTo(count)
+                        weChatManager.launchWeChatUpTo(count, reserving: weChatManager.restorableIDs)
                         dismiss()
                     }
                 }

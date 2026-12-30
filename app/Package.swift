@@ -14,8 +14,9 @@ let package = Package(
             name: "WeClone",
             path: "WeClone",
             resources: [
-                .process("Assets.xcassets")
+                .copy("Resources/WeChatPayQR.png")
             ]
-        )
+        ),
+        .testTarget(name: "WeCloneTests", dependencies: ["WeClone"])
     ]
 )

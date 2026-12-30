@@ -3,12 +3,16 @@ import SwiftUI
 import Combine
 import UserNotifications
 
+@MainActor
 class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     var statusItem: NSStatusItem?
     var statusMenu: NSMenu?
     var dashboardWindow: NSWindow?
     var weChatManager = WeChatManager()
     var autoUpdate: AutoUpdateController?
+    let directory = AccountDirectory()
+    let windowSizer = DashboardWindowSizer()
+    private var openingIDs: Set<String> = []
     private var cancellables = Set<AnyCancellable>()
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -23,6 +27,11 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         updater.startMonitoring()
     }
 
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        showDashboardWindow()
+        return false
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         cancellables.removeAll()
     }
@@ -31,15 +40,24 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private func startSummaryPolling() {
         weChatManager.startSummaryPolling()
         weChatManager.$runningSummaries
+            .removeDuplicates { lhs, rhs in
+                lhs.elementsEqual(rhs) { a, b in
+                    a.bundleIdentifier == b.bundleIdentifier && a.activeWxid == b.activeWxid
+                        && a.expectedWxid == b.expectedWxid && a.displayName == b.displayName
+                }
+            }
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
-                self?.updateStatusButton()
+                guard let self else { return }
+                self.updateStatusButton()
+                self.directory.refresh(self.weChatManager)
             }
             .store(in: &cancellables)
     }
 
     func setupMenuBar() {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        statusItem?.button?.setAccessibilityLabel("WeClone W+")
         statusMenu = NSMenu()
         statusMenu?.delegate = self
         statusItem?.menu = statusMenu
@@ -49,18 +67,29 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func setupDashboardWindow(updater: AutoUpdateController) {
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 820, height: 600),
+            contentRect: NSRect(origin: .zero, size: DashboardSizing.defaultContentSize),
             styleMask: [.titled, .closable, .miniaturizable, .resizable],
             backing: .buffered,
             defer: false
         )
+        window.styleMask.insert(.fullSizeContentView)
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isOpaque = false
+        window.backgroundColor = .clear
         window.title = "WeClone"
         window.isReleasedWhenClosed = false
-        let hosting = NSHostingView(rootView: DashboardView(weChatManager: weChatManager, autoUpdate: updater))
+        windowSizer.window = window
+        window.delegate = windowSizer
+        let hosting = NSHostingView(rootView: DashboardView(
+            weChatManager: weChatManager, autoUpdate: updater, directory: directory,
+            onHeightChange: { [weak self] height in self?.windowSizer.update(height: height) }
+        ))
         hosting.sizingOptions = .minSize
         window.contentView = hosting
-        window.contentMinSize = NSSize(width: 720, height: 520)
-        window.setContentSize(NSSize(width: 820, height: 600))
+        window.initialFirstResponder = hosting
+        window.contentMinSize = DashboardSizing.minimum
+        window.setContentSize(DashboardSizing.defaultContentSize)
         // macOS 26 的 window.center() 会把窗放到屏幕外且缩水，必须显式 setFrameOrigin
         centerDashboardWindow(on: window)
         dashboardWindow = window
@@ -68,12 +97,14 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     /// 窗口小于内容最小尺寸说明被系统缩水，重新钉回标准尺寸并居中
     private func centerDashboardWindow(on window: NSWindow) {
-        let size = NSSize(width: 820, height: 600)
+        if window.frame.width < window.contentMinSize.width {
+            window.setContentSize(DashboardSizing.defaultContentSize)
+        }
+        let size = window.frame.size
         guard let screen = NSScreen.main else { return }
         let visible = screen.visibleFrame
         let x = visible.midX - size.width / 2
         let y = visible.midY - size.height / 2
-        window.setContentSize(size)
         window.setFrameOrigin(NSPoint(x: x, y: y))
     }
 
@@ -81,11 +112,15 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let window = dashboardWindow, window.frame.width < window.contentMinSize.width {
             centerDashboardWindow(on: window)
         }
+        if dashboardWindow?.isMiniaturized == true { dashboardWindow?.deminiaturize(nil) }
         dashboardWindow?.makeKeyAndOrderFront(nil)
+        windowSizer.fit()
         NSApp.activate(ignoringOtherApps: true)
     }
 
-    func menuWillOpen(_ menu: NSMenu) {
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        // 菜单展开前更新，跟踪期间保留每个菜单项原来的目标。
+        guard menu === statusMenu else { return }
         rebuildStatusMenu()
     }
 
@@ -94,14 +129,9 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         let count = summaries.count
         if let button = statusItem?.button {
             button.title = count > 0 ? "W+ \(count)" : "W+"
-            if summaries.isEmpty {
-                button.toolTip = "WeClone"
-            } else {
-                button.toolTip = summaries.map {
-                    let mark = $0.bindingStatus.contains("账号和绑定不一致") ? "⚠︎ " : ""
-                    return "\(mark)\($0.displayName)：\($0.activeWxid.flatMap { weChatManager.shortWxid($0) } ?? "未识别账号")"
-                }.joined(separator: "、")
-            }
+            button.toolTip = summaries.isEmpty ? "WeClone" : summaries.map {
+                $0.displayName + ($0.bindingStatus.contains("账号和绑定不一致") ? " ⚠︎ 账号不一致" : "")
+            }.joined(separator: "、")
         }
     }
 
@@ -109,111 +139,183 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         guard let menu = statusMenu else { return }
         menu.removeAllItems()
 
-        // 只读轮询发布的缓存：主线程在这里做磁盘扫描曾把启动和开菜单卡死数分钟（TCC 重判定时无框可弹）
+        let snapshot = directory.snapshot
         let summaries = weChatManager.runningSummaries
-        let infoTitle = summaries.isEmpty
-            ? "暂无微信运行"
-            : "运行中: " + summaries.map { $0.displayName }.joined(separator: "、")
-        let infoItem = NSMenuItem(title: infoTitle, action: nil, keyEquivalent: "")
-        infoItem.isEnabled = false
-        menu.addItem(infoItem)
-
-        if !summaries.isEmpty {
-            for item in summaries {
-                let status = item.bindingStatus.contains("账号和绑定不一致") ? " ⚠︎ 账号对不上" : ""
-                let sub = NSMenuItem(title: "    \(item.displayName)：\(weChatManager.shortWxid(item.activeWxid))\(status)", action: nil, keyEquivalent: "")
-                sub.isEnabled = false
-                menu.addItem(sub)
-            }
+        let runningIDs = Set(weChatManager.getRunningMainWeChatBundleIds())
+        let accounts = QuickAccount.entries(snapshot: snapshot, running: summaries, runningIDs: runningIDs)
+        menu.autoenablesItems = false
+        for account in accounts {
+            let item = account.menuItem(target: self, action: #selector(onSelectAccount(_:)))
+            item.isEnabled = !openingIDs.contains(account.id)
+            menu.addItem(item)
         }
+        if !accounts.isEmpty { menu.addItem(.separator()) }
 
-        menu.addItem(NSMenuItem.separator())
-
-        // 按使用频率排：一键全开最高频，其次是启动类，记住/打开窗口次之，维护类垫底
-        menu.addItem(NSMenuItem(title: "按账号重启（一键全开）", action: #selector(onRelaunchByBindings), keyEquivalent: ""))
-        menu.addItem(NSMenuItem(title: "再开一个微信", action: #selector(onLaunchNewWeChat), keyEquivalent: "n"))
-
-        let launchToItem = NSMenuItem(title: "同时开多个", action: nil, keyEquivalent: "")
+        func add(_ title: String, _ action: Selector, _ key: String = "", to parent: NSMenu? = nil) {
+            let item = NSMenuItem(title: title, action: action, keyEquivalent: key)
+            item.target = self
+            (parent ?? menu).addItem(item)
+        }
+        let count = runningIDs.count
+        let hasFavorites = !snapshot.names.isEmpty
+        let activeFavorites = snapshot.rows.filter { $0.expectedWxid != nil && runningIDs.contains($0.bundleIdentifier) }
+        if snapshot.names.count > activeFavorites.count {
+            add("打开常用账号", #selector(onOpenFavorites))
+        }
+        if count > 0 || accounts.isEmpty {
+            add(count == 0 ? "打开微信" : "再开一个", #selector(onLaunchNewWeChat), "n")
+        } else if let first = menu.items.first(where: {
+            ($0.representedObject as? QuickAccount)?.id == "com.tencent.xinWeChat"
+        }) {
+            first.keyEquivalent = "n"
+        }
+        let launchToItem = NSMenuItem(title: "按数量打开", action: nil, keyEquivalent: "")
         let launchSubmenu = NSMenu()
-        [2, 3, 4].forEach { count in
-            let item = NSMenuItem(title: "一共开 \(count) 个微信", action: #selector(onLaunchToCount(_:)), keyEquivalent: "")
-            item.tag = count
+        let start = max(2, count + 1)
+        for number in start...(start + 2) {
+            let target = WindowTarget(running: count, total: number)
+            let item = NSMenuItem(title: target.menuTitle, action: #selector(onLaunchToCount(_:)), keyEquivalent: "")
+            item.tag = number
             item.target = self
             launchSubmenu.addItem(item)
         }
         launchToItem.submenu = launchSubmenu
         menu.addItem(launchToItem)
+        if count > 0 { add("退出所有微信…", #selector(onCloseAllWeChat), "k") }
 
-        menu.addItem(NSMenuItem(title: "关闭全部微信", action: #selector(onCloseAllWeChat), keyEquivalent: "k"))
-
-        menu.addItem(NSMenuItem.separator())
-
-        menu.addItem(NSMenuItem(title: "记住所有运行中的账号", action: #selector(onBindTopTwoRunning), keyEquivalent: "b"))
-        menu.addItem(NSMenuItem(title: "打开主窗口", action: #selector(onOpenDashboard), keyEquivalent: "d"))
-
-        menu.addItem(NSMenuItem.separator())
-
-        menu.addItem(NSMenuItem(title: "撤销上一步", action: #selector(onUndoLastAction), keyEquivalent: "z"))
-        menu.items.last?.isEnabled = weChatManager.canUndoLastAction
-        menu.addItem(NSMenuItem(title: "复制诊断信息", action: #selector(onCopyDiagnostics), keyEquivalent: "c"))
-        menu.addItem(NSMenuItem(title: "重置设置", action: #selector(onResetMappings), keyEquivalent: "r"))
-        menu.addItem(NSMenuItem.separator())
-        menu.addItem(NSMenuItem(title: "退出 WeClone", action: #selector(onQuitApp), keyEquivalent: "q"))
-
+        menu.addItem(.separator())
+        add("打开主窗口", #selector(onOpenDashboard), "d")
+        let more = NSMenuItem(title: "更多操作", action: nil, keyEquivalent: "")
+        let options = NSMenu()
+        options.autoenablesItems = false
+        if count > 0 {
+            add("批量设为常用…", #selector(onRememberRunning), "b", to: options)
+            if hasFavorites {
+                add("退出所有微信，再打开常用账号…", #selector(onRelaunchByBindings), to: options)
+            }
+            options.addItem(.separator())
+        }
+        if weChatManager.canUndoLastAction {
+            add("撤销上次操作", #selector(onUndoLastAction), "z", to: options)
+        }
+        add("复制诊断信息", #selector(onCopyDiagnostics), "c", to: options)
+        add("清空备注和常用账号…", #selector(onResetMappings), "r", to: options)
+        more.submenu = options
+        menu.addItem(more)
+        menu.addItem(.separator())
+        add("退出 WeClone", #selector(onQuitApp), "q")
         updateStatusButton()
+    }
+
+    /// 耗时的打开和克隆操作串行执行，避免连续点击时同时创建同一个副本。
+    private let launchQueue = DispatchQueue(label: "com.weclone.menu.launch", qos: .userInitiated)
+
+    private func launchInBackground(_ action: @escaping (WeChatManager) -> Void) {
+        let manager = weChatManager
+        launchQueue.async(execute: DispatchWorkItem {
+            action(manager)
+            manager.refreshSummariesNow()
+        })
+    }
+
+    @objc func onSelectAccount(_ sender: NSMenuItem) {
+        guard let account = sender.representedObject as? QuickAccount else { return }
+        let id = account.id
+        let running = weChatManager.getRunningMainWeChatBundleIds().contains(id)
+        switch account.action(isRunningNow: running) {
+        case .activate:
+            if !weChatManager.activateInstance(bundleId: id) {
+                weChatManager.refreshSummariesNow()
+                showDashboardWindow()
+            }
+            return
+        case .refresh:
+            weChatManager.refreshSummariesNow()
+            showDashboardWindow()
+            return
+        case .open:
+            break
+        }
+        guard openingIDs.insert(id).inserted else { return }
+        launchInBackground { [weak self] manager in
+            let result = manager.openInstance(bundleId: id)
+            DispatchQueue.main.async { [weak self] in
+                self?.openingIDs.remove(id)
+                if result.hasPrefix("无法") { self?.showDashboardWindow() }
+            }
+        }
     }
 
     @objc func onLaunchNewWeChat() {
-        _ = weChatManager.launchNewWeChat()
-        updateStatusButton()
+        let reserved = weChatManager.restorableIDs
+        launchInBackground { _ = $0.launchNewWeChat(reserving: reserved) }
     }
 
     @objc func onLaunchToCount(_ sender: NSMenuItem) {
-        weChatManager.launchWeChatUpTo(sender.tag)
-        updateStatusButton()
+        let number = sender.tag
+        let reserved = weChatManager.restorableIDs
+        launchInBackground { $0.launchWeChatUpTo(number, reserving: reserved) }
     }
 
     @objc func onOpenDashboard() {
         showDashboardWindow()
     }
 
-    @objc func onBindTopTwoRunning() {
+    @objc func onOpenFavorites() {
+        guard !weChatManager.rememberedWindowNames.isEmpty else {
+            showDashboardWindow()
+            return
+        }
+        launchInBackground { _ = $0.openFavorites() }
+    }
+
+    @objc func onRememberRunning() {
+        guard confirm("将已登录的账号设为常用？", detail: "最多添加前 4 个识别到的账号。换过账号的微信会改用当前账号。", action: "设为常用") else { return }
         _ = weChatManager.autoBindRunningInstances(limit: 4)
+        weChatManager.refreshSummariesNow()
         updateStatusButton()
     }
 
     @objc func onRelaunchByBindings() {
-        // 关停再拉起全程带等待，放后台做，别把菜单栏卡住
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            guard let self else { return }
-            _ = self.weChatManager.relaunchByBindings()
-            DispatchQueue.main.async {
-                self.updateStatusButton()
-            }
+        let names = weChatManager.rememberedWindowNames
+        guard !names.isEmpty else {
+            showDashboardWindow()
+            return
         }
+        let running = weChatManager.getRunningWeChatCount() > 0
+        if running && !confirm("退出所有微信，再打开常用账号？",
+                               detail: "只会重新打开 \(names.joined(separator: "、"))。", action: "退出并重开") { return }
+        launchInBackground { _ = $0.relaunchByBindings(allowClosing: running) }
     }
 
     @objc func onCloseAllWeChat() {
+        guard confirm("退出所有微信？", detail: "所有正在运行的微信都会退出。", action: "全部退出") else { return }
         weChatManager.closeAllWeChat()
         updateStatusButton()
     }
 
-    @objc func onResetMappings() {
+    private func confirm(_ title: String, detail: String, action: String) -> Bool {
         let alert = NSAlert()
-        alert.messageText = "重置设置"
-        alert.informativeText = "将清空名称和账号记忆，不会删除微信数据。"
+        alert.messageText = title
+        alert.informativeText = detail
         alert.alertStyle = .warning
-        alert.addButton(withTitle: "重置")
         alert.addButton(withTitle: "取消")
-        let response = alert.runModal()
-        if response == .alertFirstButtonReturn {
-            _ = weChatManager.resetLocalMappingsForExport()
-            updateStatusButton()
-        }
+        alert.addButton(withTitle: action)
+        return alert.runModal() == .alertSecondButtonReturn
+    }
+
+    @objc func onResetMappings() {
+        guard confirm("清空全部备注和常用账号？", detail: "不会删除聊天数据，也不会退出微信。", action: "清除") else { return }
+        _ = weChatManager.resetLocalMappingsForExport()
+        directory.refresh(weChatManager)
+        weChatManager.refreshSummariesNow()
+        updateStatusButton()
     }
 
     @objc func onUndoLastAction() {
         _ = weChatManager.undoLastOperation()
+        directory.refresh(weChatManager)
+        weChatManager.refreshSummariesNow()
         updateStatusButton()
     }
 
@@ -228,7 +330,7 @@ class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 extension AppDelegate: UNUserNotificationCenterDelegate {
     /// 应用在前台时也以横幅形式展示串号提醒
-    func userNotificationCenter(
+    nonisolated func userNotificationCenter(
         _ center: UNUserNotificationCenter,
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
