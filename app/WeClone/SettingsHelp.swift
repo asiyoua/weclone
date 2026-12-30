@@ -96,7 +96,7 @@ struct SettingsHelp: View {
             jump(.clones)
         case .update:
             Text("在「通用设置」开启「自动检查更新」后，启动时和之后每 24 小时检查一次。开启「自动下载并安装」后，手动检查到新版本也会自动安装。")
-            Text("反馈问题时，可在「关于」里联系作者。诊断信息含备注和文件路径，分享前请先检查。")
+            Text("在「关于」里点「GitHub Issues」反馈问题。帖子公开可见，发布前请删去诊断信息和截图里的账号、备注和文件路径。")
             HStack(spacing: 14) {
                 jump(.general)
                 jump(.about)

@@ -59,8 +59,8 @@ struct AboutView: View {
                 link("github.com/asiyoua/weclone", to: "https://github.com/asiyoua/weclone")
             }
             SettingsDivider()
-            SettingsRow(label: "联系作者") {
-                link("xinzhu400@gmail.com", to: "mailto:xinzhu400@gmail.com")
+            SettingsRow(label: "反馈问题") {
+                link("GitHub Issues", to: "https://github.com/asiyoua/weclone/issues")
             }
             SettingsDivider()
             SettingsRow(label: "诊断信息") {
@@ -122,7 +122,7 @@ private struct SupportAuthorSheet: View {
                         .strokeBorder(Color.black.opacity(0.08))
                 }
             } else {
-                Text("未能加载二维码，请通过「关于」页联系作者。")
+                Text("未能加载二维码，请在「关于」页反馈问题。")
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
             }
